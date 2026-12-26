@@ -184,3 +184,8 @@ skip diagnostic. This checks declared reads, not semantic application, missing
 Skills lines or deliberate hook bypass. New clones must run setup: Git does not
 clone local hooksPath configuration. Cache-only skill readability does not mean
 the audit executable or hooks are ready. No account files are edited.
+
+GitHub writes a new message for a squash merge, without the stamp. For those commits
+`check` and `sessions` find the pull request that the commit merged and use the stamps on
+its own commits, read with `gh api`. A skill counts as read when any of them says `ok`.
+If the lookup fails, the skill is graded from the saved transcript or reads `nolog`.

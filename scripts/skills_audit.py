@@ -19,6 +19,8 @@ The nightly review (docs/nightly-review.md step 4d) runs it for the day that jus
         errors and UNVERIFIED never block. `check` trusts a commit's Skills-Read trailer and `sessions` leaves out
         sessions whose commits are all stamped, so the nightly pages only unstamped sessions (10-28: paging 13 sessions did
         not fit 25 minutes). The trailer is computed evidence, not a proof against deliberate edits.
+        GitHub writes a new message for a squash merge and drops the trailer, so `check` and `sessions` read it from that pull
+        request's own commits through `gh api` (Career P800, 12-26: 23 names on 12 squash merges looked unread)
     python3 tools/skills_audit.py reports --events DIR [--save job-market/audit/skills/<day>-reports.txt]
         grades every saved session in DIR that posted a work report, with or without a commit (Probe 8, 10-28: fresh threads
         skipped a required read in 5 of 9 cases and named no Skills line, so the commit check never saw them). Besides the
@@ -28,7 +30,9 @@ The nightly review (docs/nightly-review.md step 4d) runs it for the day that jus
         verification-before-completion. One `report` line per session, then the `skills_reports` summary.
     python3 tools/skills_audit.py selftest [--pinned-sources]
         deterministic offline fixtures always; --pinned-sources also checks actual pinned source objects with measured lengths
-Default day: yesterday in Tbilisi; default repos: this one and ../eugene-s-job-hub when present. No network, no writes.
+Default day: yesterday in Tbilisi; default repos: this one and ../eugene-s-job-hub when present. No writes; the only network
+use is `gh api` reads for squash merges (`stamp`, `reports` and `selftest` use none). A failed lookup is reported on stderr and leaves the
+commit unstamped, so its skills grade from the saved transcript or read nolog, never ok.
 
 Each named skill prints one line:
   ok       successful paired output covers every unique nonblank pinned source line (humanizer pattern bodies also count)
@@ -94,20 +98,49 @@ def stamped(body):
 def commits(repo, day):
     """-> [(sha, subject, session, [skill names] or None for none/missing)] for commits made on day (Tbilisi)."""
     out = subprocess.run(['git', '-C', repo, 'log', '--all', '--since', f'{day}T00:00:00+04:00',
-                          '--until', f'{day}T23:59:59+04:00', '--format=%H%x1f%B%x1e'],
+                          '--until', f'{day}T23:59:59+04:00', '--format=%H%x1f%ce%x1f%B%x1e'],
                          capture_output=True, text=True).stdout
     rows = []
     for rec in out.split('\x1e'):
         if '\x1f' not in rec: continue
-        sha, body = rec.strip().split('\x1f', 1)
+        sha, committer, body = rec.strip().split('\x1f', 2)
         ses = re.search(r'Claude-Session: \S*/(session_\w+)', body)
         if not ses: continue
-        rows.append((sha[:8], body.splitlines()[0][:60], ses.group(1), skill_names(body)))
-        STAMPS[sha[:8]] = stamped(body)
+        names, stamps = skill_names(body), stamped(body)
+        if committer == 'noreply@github.com' and any(not (stamps or {}).get(n) for n in names or []):
+            stamps = {**squash_stamps(repo, sha), **(stamps or {})}   # GitHub wrote this message, so no commit-msg hook ran on it
+        rows.append((sha[:8], body.splitlines()[0][:60], ses.group(1), names))
+        STAMPS[sha[:8]] = stamps
     return rows
 
 
-STAMPS = {}   # short sha -> stamped(body) for the commits() rows read so far
+STAMPS = {}   # short sha -> stamped(body), plus a squash merge's pull request stamps, for the commits() rows read so far
+
+
+def gh_api(path):
+    run = subprocess.run(['gh', 'api', path], capture_output=True, text=True, timeout=30)
+    if run.returncode: raise OSError((run.stderr.strip().splitlines() or ['gh api failed'])[-1])
+    return json.loads(run.stdout)
+
+
+def squash_stamps(repo, sha):
+    """{name: verdict} from the commits of the pull request whose merge made `sha`; {} when there is none or it can't be read.
+    One `ok` is enough: a skill read for any commit of the pull request was read for its work. The pull request is found by its
+    merge commit, not by a "(#N)" in the subject, which a direct commit can also carry.
+    """
+    out = {}
+    try:
+        url = subprocess.run(['git', '-C', repo, 'remote', 'get-url', 'origin'], check=True, capture_output=True, text=True).stdout.strip()
+        slug = '/'.join(re.split(r'[/:]', re.sub(r'(\.git)?/*$', '', url))[-2:])
+        for pr in gh_api(f'repos/{slug}/commits/{sha}/pulls'):
+            if pr.get('merge_commit_sha') != sha: continue
+            for commit in gh_api(f"repos/{slug}/pulls/{pr['number']}/commits?per_page=100"):
+                for name, v in (stamped(commit['commit']['message']) or {}).items():
+                    if out.get(name) != 'ok': out[name] = v
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+        print(f'skills audit: pull request commits of {sha[:8]} not read ({e})', file=sys.stderr)
+        return {}
+    return out
 
 
 def transcripts(session_id, home=None):
@@ -671,6 +704,37 @@ def selftest(pinned_sources=False):
             with patch(__name__ + '.commits', return_value=[(sha, 'fixture', 'session_x', ['humanizer'])]):
                 assert check('fixture', [ROOT], os.path.join(d, 'absent')) == 1; count += 1
             STAMPS.pop(sha)
+            # A squash merge has no trailer (12-26, Career P800): its verdicts come from the pull request's own commits.
+            repo = os.path.join(d, 'squash')
+            def git(*args, committer='noreply@github.com'):
+                return subprocess.run(['git', '-C', repo, *args], check=True, capture_output=True, text=True, env={
+                    **os.environ, 'GIT_AUTHOR_NAME': 'x', 'GIT_AUTHOR_EMAIL': 'x@example.invalid', 'GIT_COMMITTER_NAME': 'x', 'GIT_COMMITTER_EMAIL': committer,
+                    'GIT_AUTHOR_DATE': '2026-10-28T12:00:00+04:00', 'GIT_COMMITTER_DATE': '2026-10-28T12:00:00+04:00'}).stdout.strip()
+            os.makedirs(repo); git('init', '-q'); git('remote', 'add', 'origin', 'https://github.com/o/r.git')
+            def squash(messages, committer='noreply@github.com', merged=True, trailer=''):
+                git('commit', '-q', '--no-verify', '--allow-empty', '-m', 'Fix (#7)\n\nSkills: humanizer, impeccable\n' + trailer + 'Claude-Session: https://claude.ai/code/session_x', committer=committer)
+                full, calls = git('rev-parse', 'HEAD'), []
+                def api(path):
+                    calls.append(path)
+                    if messages is None: raise OSError('HTTP 404')
+                    if path == f'repos/o/r/commits/{full}/pulls': return [{'number': 7, 'merge_commit_sha': full if merged else 'other'}]
+                    assert path == 'repos/o/r/pulls/7/commits?per_page=100', path
+                    return [{'commit': {'message': m}} for m in messages]
+                with patch(__name__ + '.gh_api', side_effect=api), contextlib.redirect_stderr(io.StringIO()):
+                    commits(repo, '2026-10-28')
+                    got = STAMPS[full[:8]]
+                    code = check('2026-10-28', [repo], os.path.join(d, 'absent'))
+                git('update-ref', '-d', 'HEAD')
+                return got, code, calls
+            both = 'x\n\nSkills-Read: humanizer ok, impeccable ok'
+            assert squash([both])[:2] == ({'humanizer': 'ok', 'impeccable': 'ok'}, 0); count += 1
+            assert squash([both, 'x\n\nSkills-Read: humanizer UNVERIFIED'])[:2] == ({'humanizer': 'ok', 'impeccable': 'ok'}, 0); count += 1
+            assert squash(['x\n\nSkills-Read: humanizer ok'])[:2] == ({'humanizer': 'ok'}, 1); count += 1   # impeccable: nolog
+            assert squash(['x\n\nSkills-Read: humanizer ok, impeccable PARTIAL'])[:2] == ({'humanizer': 'ok', 'impeccable': 'PARTIAL'}, 1); count += 1
+            assert squash(None)[:2] == ({}, 1); count += 1   # a failed fetch is never a read
+            assert squash([both], merged=False)[:2] == ({}, 1); count += 1   # another pull request's reads do not count
+            assert squash([both], committer='x@example.invalid') == (None, 1, []); count += 1   # a direct commit is not looked up
+            assert squash([], trailer='Skills-Read: humanizer ok, impeccable ok\n') == ({'humanizer': 'ok', 'impeccable': 'ok'}, 0, []); count += 1
         if pinned_sources:
             integration_count = 0
             for name in ('humanizer', 'verification-before-completion', 'impeccable'):
